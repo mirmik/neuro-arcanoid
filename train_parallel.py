@@ -35,12 +35,19 @@ def train(num_envs: int = NUM_ENVS):
         epsilon_start=1.0,
         epsilon_end=0.01,
         epsilon_decay=200_000,
-        batch_size=512,
-        tau=0.005 * 2,
-        buffer_size=4_000_000,
+        batch_size=1024,
+        tau=0.005,
+        buffer_size=500_000,
         hidden=256,
         dropout=0.02,
+        n_step=3,
     )
+
+    # LR schedule: 1e-3 → 1e-4 (линейный decay за ~2.5M env шагов)
+    num_trains_per_iter = max(1, num_envs // TRAIN_EVERY)
+    lr_decay_env_steps = 2_500_000
+    lr_decay_train_steps = (lr_decay_env_steps // num_envs) * num_trains_per_iter
+    agent.setup_lr_schedule(lr_decay_train_steps, min_lr=1e-4)
 
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
 
@@ -76,9 +83,9 @@ def train(num_envs: int = NUM_ENVS):
             # 3. сохраняем переходы, отслеживаем эпизоды
             for i in range(num_envs):
                 if dones[i]:
-                    agent.store(obs[i], actions[i], rewards[i], infos[i]["terminal_obs"], True)
+                    agent.store(obs[i], actions[i], rewards[i], infos[i]["terminal_obs"], True, env_id=i)
                 else:
-                    agent.store(obs[i], actions[i], rewards[i], next_obs[i], False)
+                    agent.store(obs[i], actions[i], rewards[i], next_obs[i], False, env_id=i)
 
                 ep_reward[i] += rewards[i]
                 ep_steps[i] += 1
@@ -120,6 +127,7 @@ def train(num_envs: int = NUM_ENVS):
                         f"Score {sum(recent_s)/n:5.0f} | "
                         f"EpLen {sum(recent_st)/n:5.0f} | "
                         f"Eps {agent.epsilon:.3f} | "
+                        f"LR {agent.lr:.1e} | "
                         f"Best {best_score:5d} | "
                         f"SPS {sps:,.0f}"
                     )

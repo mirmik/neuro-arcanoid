@@ -15,10 +15,21 @@ import sys
 import os
 import glob
 import pygame
+import torch
 
 from game.engine import ArkanoidEngine, Action
 from game.renderer import Renderer
 from agent.dqn import DQNAgent
+from agent.ppo import PPOAgent
+
+
+def _load_agent(path: str):
+    """Загрузить агента, автоматически определив тип (DQN или PPO)."""
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    agent_type = checkpoint.get("agent_type", "dqn")
+    if agent_type == "ppo":
+        return PPOAgent.from_checkpoint(path)
+    return DQNAgent.from_checkpoint(path)
 
 
 def _latest_checkpoint(directory="checkpoints"):
@@ -34,8 +45,8 @@ def main():
     checkpoint = sys.argv[1] if len(sys.argv) > 1 else _latest_checkpoint()
 
     engine = ArkanoidEngine()
-    agent = DQNAgent.from_checkpoint(checkpoint)
-    print(f"Loaded: {checkpoint}")
+    agent = _load_agent(checkpoint)
+    print(f"Loaded: {checkpoint} ({type(agent).__name__})")
 
     renderer = Renderer(engine)
     engine.reset()
@@ -50,8 +61,8 @@ def main():
                     running = False
                 elif event.key == pygame.K_SPACE:
                     checkpoint = sys.argv[1] if len(sys.argv) > 1 else _latest_checkpoint()
-                    agent.load(checkpoint)
-                    print(f"Loaded: {checkpoint}")
+                    agent = _load_agent(checkpoint)
+                    print(f"Loaded: {checkpoint} ({type(agent).__name__})")
                     engine.reset()
 
         if not engine.done:

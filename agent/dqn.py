@@ -4,11 +4,13 @@ DQN (Deep Q-Network) агент на чистом PyTorch.
 Компоненты:
   1. Q-сеть (MLP) — предсказывает Q(s, a) для каждого действия
   2. Target-сеть — стабилизирует обучение (обновляется медленно)
-  3. Replay Buffer — хранит опыт для обучения на случайных батчах
-  4. Epsilon-greedy — баланс между исследованием и эксплуатацией
+  3. Prioritized Replay Buffer — чаще достаёт переходы с большой TD-ошибкой
+  4. N-step Returns — смотрим на N шагов вперёд для быстрого распространения наград
+  5. Epsilon-greedy — баланс между исследованием и эксплуатацией
 """
 
 import random
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
@@ -19,25 +21,31 @@ import torch.optim as optim
 
 class QNetwork(nn.Module):
     """
-    Простая полносвязная сеть.
-    Вход: вектор состояния (obs_size)
-    Выход: Q-значение для каждого действия (action_size)
+    Dueling DQN: общий backbone → две головы:
+      - V(s)    — ценность состояния (1 число)
+      - A(s, a) — преимущество каждого действия (action_size чисел)
+      - Q(s, a) = V(s) + A(s, a) - mean(A)
     """
 
     def __init__(self, obs_size: int, action_size: int, hidden: int, dropout: float):
         super().__init__()
-        self.net = nn.Sequential(
+        self.backbone = nn.Sequential(
             nn.Linear(obs_size, hidden),
             nn.ReLU(),
             nn.Dropout(dropout),
             nn.Linear(hidden, hidden),
             nn.ReLU(),
             nn.Dropout(dropout),
-            nn.Linear(hidden, action_size),
         )
+        self.value_head = nn.Linear(hidden, 1)
+        self.advantage_head = nn.Linear(hidden, action_size)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
+        features = self.backbone(x)
+        value = self.value_head(features)             # (batch, 1)
+        advantage = self.advantage_head(features)     # (batch, action_size)
+        # Q = V + (A - mean(A)) — вычитание среднего для однозначности
+        return value + advantage - advantage.mean(dim=1, keepdim=True)
 
 
 @dataclass
@@ -50,17 +58,77 @@ class Transition:
     done: bool
 
 
-class ReplayBuffer:
+class SumTree:
     """
-    Циклический буфер опыта на numpy-массивах.
-    Быстрее чем deque с dataclass-ами: меньше аллокаций,
-    batch сразу готов для конвертации в тензоры.
+    Бинарное дерево сумм для O(log N) сэмплирования
+    пропорционально приоритетам.
+
+    Листья хранят приоритеты, каждый родитель = сумма детей.
+    Корень (tree[1]) = общая сумма всех приоритетов.
     """
 
-    def __init__(self, capacity: int, obs_size: int):
+    def __init__(self, capacity: int):
+        # округляем до степени 2 — все пути одной глубины,
+        # векторизованный обход работает корректно
+        self.capacity = 1
+        while self.capacity < capacity:
+            self.capacity <<= 1
+        self.tree = np.zeros(2 * self.capacity, dtype=np.float64)
+
+    @property
+    def total(self) -> float:
+        return self.tree[1]
+
+    def update(self, idx: int, priority: float):
+        pos = idx + self.capacity
+        delta = priority - self.tree[pos]
+        self.tree[pos] = priority
+        while pos > 1:
+            pos >>= 1
+            self.tree[pos] += delta
+
+    def update_batch(self, indices: np.ndarray, priorities: np.ndarray):
+        """Батчевое обновление приоритетов (без Python-цикла)."""
+        positions = indices.astype(np.int64) + self.capacity
+        self.tree[positions] = priorities
+        # поднимаемся вверх, пересчитывая родителей из детей
+        positions = np.unique(positions >> 1)
+        while len(positions) > 0 and positions[0] >= 1:
+            self.tree[positions] = self.tree[2 * positions] + self.tree[2 * positions + 1]
+            positions = np.unique(positions >> 1)
+            positions = positions[positions >= 1]
+
+    def sample_batch(self, values: np.ndarray) -> np.ndarray:
+        """Векторизованное сэмплирование N листьев одновременно."""
+        pos = np.ones(len(values), dtype=np.int64)
+        while pos.min() < self.capacity:
+            left = 2 * pos
+            left_sum = self.tree[left]
+            go_left = values <= left_sum
+            values = np.where(go_left, values, values - left_sum)
+            pos = np.where(go_left, left, left + 1)
+        return pos - self.capacity
+
+
+class PrioritizedReplayBuffer:
+    """
+    Replay Buffer с приоритетами (Prioritized Experience Replay).
+
+    Переходы с большой TD-ошибкой сэмплируются чаще.
+    Importance Sampling weights компенсируют смещение.
+
+    alpha — насколько сильно учитывать приоритеты (0 = uniform, 1 = полностью по приоритетам)
+    """
+
+    def __init__(self, capacity: int, obs_size: int, alpha: float = 0.6):
         self.capacity = capacity
+        self.alpha = alpha
         self.pos = 0
         self.size = 0
+        self.max_priority = 1.0
+
+        self.tree = SumTree(capacity)
+
         self.states = np.zeros((capacity, obs_size), dtype=np.float32)
         self.actions = np.zeros(capacity, dtype=np.int64)
         self.rewards = np.zeros(capacity, dtype=np.float32)
@@ -73,18 +141,47 @@ class ReplayBuffer:
         self.rewards[self.pos] = reward
         self.next_states[self.pos] = next_state
         self.dones[self.pos] = float(done)
+
+        # новые переходы получают максимальный приоритет
+        self.tree.update(self.pos, self.max_priority ** self.alpha)
+
         self.pos = (self.pos + 1) % self.capacity
         self.size = min(self.size + 1, self.capacity)
 
-    def sample(self, batch_size: int):
-        idx = np.random.randint(0, self.size, size=batch_size)
+    def sample(self, batch_size: int, beta: float = 0.4):
+        """
+        Сэмплировать батч пропорционально приоритетам.
+        beta — сила коррекции IS-весов (0 = без коррекции, 1 = полная коррекция).
+        """
+        # стратифицированное сэмплирование — всё через numpy, без Python-цикла
+        segment = self.tree.total / batch_size
+        lows = np.arange(batch_size, dtype=np.float64) * segment
+        values = np.random.uniform(lows, lows + segment)
+
+        indices = self.tree.sample_batch(values)
+        priorities = self.tree.tree[indices + self.tree.capacity]
+
+        # importance sampling weights
+        probs = priorities / self.tree.total
+        weights = (self.size * probs) ** (-beta)
+        weights /= weights.max()
+
         return (
-            self.states[idx],
-            self.actions[idx],
-            self.rewards[idx],
-            self.next_states[idx],
-            self.dones[idx],
+            self.states[indices],
+            self.actions[indices],
+            self.rewards[indices],
+            self.next_states[indices],
+            self.dones[indices],
+            indices,
+            weights.astype(np.float32),
         )
+
+    def update_priorities(self, indices: np.ndarray, td_errors: np.ndarray):
+        """Обновить приоритеты по TD-ошибкам (батчевое обновление дерева)."""
+        raw_priorities = np.abs(td_errors) + 1e-6
+        self.max_priority = max(self.max_priority, raw_priorities.max())
+        priorities = raw_priorities ** self.alpha
+        self.tree.update_batch(indices, priorities)
 
     def __len__(self) -> int:
         return self.size
@@ -110,7 +207,7 @@ class DQNAgent:
         obs_size: int,
         action_size: int,
         hidden: int,
-        dropout: float,
+        dropout: float = 0.0,
         lr: float = 1e-3,
         gamma: float = 0.996,
         epsilon_start: float = 1.0,
@@ -119,6 +216,10 @@ class DQNAgent:
         batch_size: int = 64,
         tau: float = 0.005,
         buffer_size: int = 50_000,
+        per_alpha: float = 0.6,
+        per_beta_start: float = 0.4,
+        per_beta_frames: int = 500_000,
+        n_step: int = 1,
         device: str = "auto",
     ):
         if device == "auto":
@@ -130,6 +231,7 @@ class DQNAgent:
         self.gamma = gamma
         self.batch_size = batch_size
         self.tau = tau
+        self.n_step = n_step
 
         # epsilon-greedy параметры
         self.epsilon_start = epsilon_start
@@ -137,19 +239,49 @@ class DQNAgent:
         self.epsilon_decay = epsilon_decay
         self.steps_done = 0
 
+        # PER параметры
+        self.per_beta_start = per_beta_start
+        self.per_beta_frames = per_beta_frames
+
+        # N-step буферы (по одному на каждую среду)
+        self._n_step_buffers: dict[int, deque] = {}
+
         # Q-сеть и её копия (target)
         self.q_net = QNetwork(obs_size, action_size, hidden, dropout).to(self.device)
         self.target_net = QNetwork(obs_size, action_size, hidden, dropout).to(self.device)
         self.target_net.load_state_dict(self.q_net.state_dict())
 
         self.optimizer = optim.Adam(self.q_net.parameters(), lr=lr)
-        self.buffer = ReplayBuffer(buffer_size, obs_size)
+        self.scheduler = None  # настраивается через setup_lr_schedule()
+        self.buffer = PrioritizedReplayBuffer(buffer_size, obs_size, alpha=per_alpha)
+
+    def setup_lr_schedule(self, decay_steps: int, min_lr: float = 1e-4):
+        """Линейный decay: lr снижается от начального до min_lr за decay_steps."""
+        initial_lr = self.optimizer.param_groups[0]["lr"]
+        self.scheduler = optim.lr_scheduler.LambdaLR(
+            self.optimizer,
+            lr_lambda=lambda step: max(
+                min_lr / initial_lr,
+                1.0 - step / decay_steps * (1.0 - min_lr / initial_lr),
+            ),
+        )
+
+    @property
+    def lr(self) -> float:
+        """Текущий learning rate."""
+        return self.optimizer.param_groups[0]["lr"]
 
     @property
     def epsilon(self) -> float:
         """Текущий epsilon — линейный спад от start до end."""
         progress = min(1.0, self.steps_done / self.epsilon_decay)
         return self.epsilon_start + (self.epsilon_end - self.epsilon_start) * progress
+
+    @property
+    def beta(self) -> float:
+        """Текущий beta для IS-коррекции PER — линейный рост от start до 1.0."""
+        progress = min(1.0, self.steps_done / self.per_beta_frames)
+        return self.per_beta_start + (1.0 - self.per_beta_start) * progress
 
     def select_action(self, state: list[float], training: bool = True) -> int:
         """
@@ -183,26 +315,52 @@ class DQNAgent:
             for a in greedy
         ]
 
-    def store(self, state, action: int, reward: float, next_state, done: bool):
-        """Сохранить переход в буфер."""
-        self.buffer.push(state, action, reward, next_state, done)
+    def store(self, state, action: int, reward: float, next_state, done: bool, env_id: int = 0):
+        """
+        Сохранить переход. При n_step > 1 накапливает N шагов
+        и вычисляет N-step return перед записью в буфер.
+        """
+        if self.n_step <= 1:
+            self.buffer.push(state, action, reward, next_state, done)
+            return
+
+        buf = self._n_step_buffers.setdefault(env_id, deque())
+        buf.append((state, action, reward))
+
+        if done:
+            # эпизод закончился — сбрасываем все накопленные переходы
+            while buf:
+                R = 0.0
+                for i, (_, _, r) in enumerate(buf):
+                    R += (self.gamma ** i) * r
+                s0, a0, _ = buf[0]
+                self.buffer.push(s0, a0, R, next_state, True)
+                buf.popleft()
+        elif len(buf) >= self.n_step:
+            # накопили N шагов — записываем самый старый
+            R = 0.0
+            for i, (_, _, r) in enumerate(buf):
+                R += (self.gamma ** i) * r
+            s0, a0, _ = buf[0]
+            self.buffer.push(s0, a0, R, next_state, False)
+            buf.popleft()
 
     def train_step(self) -> float | None:
         """
-        Один шаг обучения на случайном батче.
+        Один шаг обучения на приоритизированном батче.
         Возвращает loss или None если буфер ещё маленький.
         """
         if len(self.buffer) < self.batch_size:
             return None
 
-        s, a, r, ns, d = self.buffer.sample(self.batch_size)
+        s, a, r, ns, d, indices, weights = self.buffer.sample(self.batch_size, self.beta)
 
-        # numpy → torch (zero-copy через from_numpy, потом на device)
         states = torch.from_numpy(s).to(self.device)
         actions = torch.from_numpy(a).to(self.device)
         rewards = torch.from_numpy(r).to(self.device)
         next_states = torch.from_numpy(ns).to(self.device)
         dones = torch.from_numpy(d).to(self.device)
+        weights_t = torch.from_numpy(weights).to(self.device)
 
         # Q(s, a) — Q-значение для выбранного действия
         q_values = self.q_net(states).gather(1, actions.unsqueeze(1)).squeeze(1)
@@ -211,19 +369,25 @@ class DQNAgent:
         with torch.no_grad():
             best_actions = self.q_net(next_states).argmax(dim=1, keepdim=True)
             next_q = self.target_net(next_states).gather(1, best_actions).squeeze(1)
-            target = rewards + self.gamma * next_q * (1 - dones)
+            target = rewards + (self.gamma ** self.n_step) * next_q * (1 - dones)
 
-        # Huber loss — менее чувствителен к выбросам чем MSE
-        loss = nn.functional.smooth_l1_loss(q_values, target)
+        # TD-ошибки для обновления приоритетов
+        td_errors = (q_values - target).detach().cpu().numpy()
+        self.buffer.update_priorities(indices, td_errors)
+
+        # Weighted Huber loss — IS-веса компенсируют смещение PER
+        element_wise_loss = nn.functional.smooth_l1_loss(q_values, target, reduction="none")
+        loss = (weights_t * element_wise_loss).mean()
 
         self.optimizer.zero_grad()
         loss.backward()
-        # clip gradients для стабильности
         nn.utils.clip_grad_norm_(self.q_net.parameters(), max_norm=10.0)
         self.optimizer.step()
 
-        # мягкое обновление target-сети: θ_target ← τ·θ + (1-τ)·θ_target
         self._soft_update()
+
+        if self.scheduler is not None:
+            self.scheduler.step()
 
         self.steps_done += 1
         return loss.item()
@@ -234,13 +398,14 @@ class DQNAgent:
 
     def save(self, path: str):
         torch.save({
+            "agent_type": "dqn",
             "q_net": self.q_net.state_dict(),
             "target_net": self.target_net.state_dict(),
             "optimizer": self.optimizer.state_dict(),
             "steps_done": self.steps_done,
-            "obs_size": self.q_net.net[0].in_features,
+            "obs_size": self.q_net.backbone[0].in_features,
             "action_size": self.action_size,
-            "hidden": self.q_net.net[0].out_features,
+            "hidden": self.q_net.backbone[0].out_features,
         }, path)
 
     def load(self, path: str):
@@ -256,10 +421,9 @@ class DQNAgent:
         dev = torch.device("cuda" if device == "auto" and torch.cuda.is_available() else device if device != "auto" else "cpu")
         checkpoint = torch.load(path, map_location=dev, weights_only=True)
         # определяем размеры из метаданных или из весов
-        w0 = checkpoint["q_net"]["net.0.weight"]  # shape: (hidden, obs_size)
-        wlast = checkpoint["q_net"]["net.6.weight"]  # shape: (action_size, hidden)
+        w0 = checkpoint["q_net"]["backbone.0.weight"]  # shape: (hidden, obs_size)
         obs_size = checkpoint.get("obs_size", w0.shape[1])
-        action_size = checkpoint.get("action_size", wlast.shape[0])
+        action_size = checkpoint.get("action_size", checkpoint["q_net"]["advantage_head.weight"].shape[0])
         hidden = checkpoint.get("hidden", w0.shape[0])
         agent = cls(
             obs_size=obs_size,
